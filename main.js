@@ -1,29 +1,27 @@
-// Main workflow: one <account> selects BOTH the browser profile and the rclone remote.
-//   Browser: ./auth/<account>/            (cloakbrowser persistent context)
-//   Rclone:  <account>: in ./auth/<account>/rclone.conf (portable, gitignored)
+// Main workflow: one <account> selects the browser profile.
+//   Browser: ./auth/<account>/            (camoucat persistent context)
 //   Work:    ./tmp/<account>/             (staging, gitignored; cleaned every run)
 //   Notes:   ./notes/<input-name>.md      (global folder, kept across runs)
 //   System instructions: ./system_instructions.md (global file, read every run)
-// Usage: bun main.js <account> <local-file> [remote-path] [--headless]
+//   Model:             ./config.json {"model": "..."} (optional, read every run)
+// Usage: bun main.js <account> <local-file> [--headless] [--gen-timeout <minutes>]
 //   Headed (visible browser) is the default; pass --headless to hide it.
+//   The file is attached directly in AI Studio (no Drive/rclone routing).
 import { existsSync, copyFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { join, basename, extname, resolve } from "node:path";
-import { launchPersistentContext } from "cloakbrowser";
 import {
   resolveAccount,
+  launchProfile,
   assertBrowserProfile,
-  assertRcloneRemote,
   ensureCleanWorkDir,
-  rcloneArgs,
-  getRemoteSize,
   killStaleBrowser,
 } from "./lib/account.js";
 import {
-  NEW_CHAT_URL,
+  resolveModel,
   gotoNewChat,
   setSystemInstructions,
   runPrompt,
-  attachDriveLink,
+  attachFile,
   waitForAttachmentReady,
   waitForDone,
   copyLatestResponseMarkdown,
@@ -48,19 +46,16 @@ for (let i = 0; i < rawArgs.length; i++) {
     positionals.push(a);
   }
 }
-const [accountArg, localFile, remotePath = "uploads/"] = positionals;
+const [accountArg, localFile] = positionals;
 if (!accountArg || !localFile) {
   throw new Error(
-    "Usage: bun main.js <account> <local-file> [remote-path] [--headless] [--gen-timeout <minutes>]",
+    "Usage: bun main.js <account> <local-file> [--headless] [--gen-timeout <minutes>]",
   );
 }
 
-const { account, userDataDir, rcloneConfig, rcloneRemote, workDir } =
-  resolveAccount(accountArg);
+const { account, userDataDir, workDir } = resolveAccount(accountArg);
 
-// Both sides resolve from the SAME account name.
 assertBrowserProfile(userDataDir);
-assertRcloneRemote(rcloneRemote, rcloneConfig);
 if (!existsSync(localFile)) {
   throw new Error(`Local file not found: ${localFile}`);
 }
@@ -78,6 +73,10 @@ if (!sysText) {
   throw new Error(`${SYS_FILE} is empty. Put the system instructions in it.`);
 }
 
+// Optional ./config.json {"model": "..."} — defaults when absent.
+const model = await resolveModel();
+console.log(`[${account}] Model: ${model}`);
+
 // All staging work happens inside the per-account temp dir:
 // create it if missing, clean it if it exists.
 const dirState = ensureCleanWorkDir(workDir);
@@ -88,51 +87,7 @@ const staged = join(workDir, basename(localFile));
 copyFileSync(localFile, staged);
 
 const fileName = basename(staged);
-const dest = `${rcloneRemote}${remotePath.replace(/\/$/, "")}/${fileName}`;
-
-// Skip upload when the exact file is already in Drive (path + byte size).
-const localSize = Bun.file(localFile).size;
-const remoteSize = getRemoteSize(rcloneConfig, dest);
-if (remoteSize !== null && remoteSize === localSize) {
-  console.log(
-    `[${account}] Already in Drive: ${dest} (${localSize} bytes match). Skipping upload.`,
-  );
-} else {
-  if (remoteSize !== null) {
-    console.log(
-      `[${account}] Drive copy differs (remote ${remoteSize} vs local ${localSize} bytes). Re-uploading.`,
-    );
-  }
-  console.log(`[${account}] Uploading ${staged} -> ${dest}`);
-  let upload = Bun.spawnSync(
-    ["rclone", ...rcloneArgs(rcloneConfig, "copyto", staged, dest)],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  if (upload.exitCode !== 0) {
-    throw new Error(`rclone copyto failed: ${upload.stderr.toString().trim()}`);
-  }
-}
-
-let link = Bun.spawnSync(
-  ["rclone", ...rcloneArgs(rcloneConfig, "link", dest)],
-  { stdout: "pipe", stderr: "pipe" },
-);
-if (link.exitCode !== 0) {
-  throw new Error(`rclone link failed: ${link.stderr.toString().trim()}`);
-}
-const publicUrl = link.stdout.toString().trim();
-console.log(`[${account}] Public link: ${publicUrl}`);
-
-// The prompt input is the Drive link, not a pasted file.
-await Bun.write(
-  join(workDir, "upload.json"),
-  JSON.stringify(
-    { account, localFile: staged, dest, publicUrl, at: new Date().toISOString() },
-    null,
-    2,
-  ),
-);
-await Bun.write(join(workDir, "drive_link.txt"), publicUrl + "\n");
+console.log(`[${account}] Staged ${staged} (${Bun.file(staged).size} bytes) for direct upload.`);
 
 // Same account's browser state. Google-side flakes (e.g. "failed to load
 // file" popups) are retried with a fresh browser, flow restarted from scratch.
@@ -150,27 +105,28 @@ for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       `[${account}] Browser attempt ${attempt}/${MAX_ATTEMPTS} (${headless ? "headless" : "headed"}) ...`,
     );
     try {
-      context = await launchPersistentContext({ userDataDir, headless });
+      context = await launchProfile(userDataDir, { headless });
     } catch (e) {
-      if (/already in use/i.test(e.message || "")) {
+      if (/already in use|is already running/i.test(e.message || "")) {
         throw new Error(
-          `Browser profile ${userDataDir} is already in use by another Chromium. ` +
+          `Browser profile ${userDataDir} is already in use by another browser. ` +
             `Close it and re-run.`,
         );
       }
       throw e;
     }
-    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    // Firefox has no grantPermissions clipboard support; clipboard use in
+    // lib/aistudio.js handles activation/fallbacks itself.
     const page = context.pages()[0] ?? (await context.newPage());
-    await gotoNewChat(page);
-    console.log(`[${account}] New chat: ${NEW_CHAT_URL}`);
+    const chatUrl = await gotoNewChat(page, model);
+    console.log(`[${account}] New chat: ${chatUrl}`);
 
     await setSystemInstructions(page, sysText);
     console.log(`[${account}] System instructions set from ${SYS_FILE}.`);
 
-    const pasteMethod = await attachDriveLink(page, publicUrl);
+    await attachFile(page, resolve(staged));
     console.log(
-      `[${account}] Drive link pasted (via ${pasteMethod}). Waiting for file to load...`,
+      `[${account}] File attached directly. Waiting for it to load...`,
     );
     const chip = await waitForAttachmentReady(page);
     console.log(`[${account}] File loaded: ${chip.text}`);
@@ -253,15 +209,4 @@ if (
     unlinkSync(origResolved);
     console.log(`[${account}] Removed original input: ${localFile}`);
   }
-}
-const del = Bun.spawnSync(
-  ["rclone", ...rcloneArgs(rcloneConfig, "delete", dest)],
-  { stdout: "pipe", stderr: "pipe" },
-);
-if (del.exitCode !== 0) {
-  console.log(
-    `[${account}] WARNING: Drive cleanup failed for ${dest}: ${del.stderr.toString().trim()}`,
-  );
-} else {
-  console.log(`[${account}] Removed Drive input: ${dest}`);
 }

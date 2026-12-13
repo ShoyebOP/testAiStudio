@@ -8,7 +8,7 @@ The user has intermediate JavaScript knowledge and no hands-on browser automatio
 
 <objective>
 Build a reliable automation workflow that:
-1. Uploads file to google drive and generate public link with rclone.
+1. Attaches the file directly in Google AI Studio (verified >50 MB via `setInputFiles`; no rclone/Drive routing).
 2. Opens Google AI Studio using the user's authenticated browser profile.
 3. Extracts relevant conversation content while preserving its structure.
 4. Generates organized, study-ready notes from that content.
@@ -37,8 +37,8 @@ Use Bun as the runtime. Prefer Bun-compatible APIs and standard Web APIs. But us
 </runtime>
 
 <browser_automation>
-Use CloakBrowser (`cloakbrowser`) with `playwright-core` as the automation driver.
-CloakBrowser manages its own Chromium binary. Do not instruct the user to install Playwright's bundled Chromium or use `playwright install chromium`.
+Use Camoucat via `camoucore/camoucat` (Firefox engine) with `playwright-core` (pinned 1.62.0, camoucore caps <1.63) as the automation driver. `camoucore` is a launcher library returning a standard Playwright `BrowserContext` — it is not the Camoucat MCP server; never link the MCP debug session/profile into this project.
+Camoucat manages its own Firefox binary (cached at `~/.cache/camoucat/`; seed it from an existing install instead of re-downloading). Do not instruct the user to install Playwright's bundled browsers or use `playwright install`.
 Use headed browser sessions when human login or manual inspection is required.
 </browser_automation>
 
@@ -48,7 +48,7 @@ Use headed browser sessions when human login or manual inspection is required.
   </authentication>
 
   <documentation>
-    use find-docs skill for every dependency context. like playwright and cloakbrowser.
+    use find-docs skill for every dependency context. like playwright and camoucore/camoucat.
   </documentation>
 </technical_constraints>
 

@@ -151,6 +151,9 @@ vite.config.ts.timestamp-*
 # Browser auth profiles (account isolation)
 auth/
 
+# Local model choice (optional; code defaults when absent)
+config.json
+
 # Local work staging (cleaned every run) and study-note output:
 tmp/
 notes/
